@@ -1,0 +1,552 @@
+import { useState } from "react";
+
+const ZONES = [
+  { min: 0, max: 20, color: "#9C4A3C", label: "Avoid" },
+  { min: 20, max: 40, color: "#B8763F", label: "Caution" },
+  { min: 40, max: 60, color: "#8C8465", label: "Hold" },
+  { min: 60, max: 80, color: "#6E8F5C", label: "Buy" },
+  { min: 80, max: 100, color: "#3F6B4F", label: "Strong Buy" },
+];
+
+// A small set of recognizable names/tickers so common lookups resolve cleanly.
+const KNOWN = [
+  { ticker: "AAPL", name: "Apple Inc.", type: "Stock" },
+  { ticker: "MSFT", name: "Microsoft Corporation", type: "Stock" },
+  { ticker: "GOOGL", name: "Alphabet Inc.", type: "Stock" },
+  { ticker: "AMZN", name: "Amazon.com, Inc.", type: "Stock" },
+  { ticker: "TSLA", name: "Tesla, Inc.", type: "Stock" },
+  { ticker: "NVDA", name: "NVIDIA Corporation", type: "Stock" },
+  { ticker: "META", name: "Meta Platforms, Inc.", type: "Stock" },
+  { ticker: "NFLX", name: "Netflix, Inc.", type: "Stock" },
+  { ticker: "JPM", name: "JPMorgan Chase & Co.", type: "Stock" },
+  { ticker: "KO", name: "The Coca-Cola Company", type: "Stock" },
+  { ticker: "DIS", name: "The Walt Disney Company", type: "Stock" },
+  { ticker: "BRK.B", name: "Berkshire Hathaway Inc.", type: "Stock" },
+  { ticker: "VTI", name: "Vanguard Total Stock Market ETF", type: "ETF" },
+  { ticker: "VOO", name: "Vanguard S&P 500 ETF", type: "ETF" },
+  { ticker: "SPY", name: "SPDR S&P 500 ETF Trust", type: "ETF" },
+  { ticker: "QQQ", name: "Invesco QQQ Trust", type: "ETF" },
+  { ticker: "VXUS", name: "Vanguard Total International Stock ETF", type: "ETF" },
+  { ticker: "BND", name: "Vanguard Total Bond Market ETF", type: "ETF" },
+  { ticker: "ARKK", name: "ARK Innovation ETF", type: "ETF" },
+  { ticker: "SCHD", name: "Schwab U.S. Dividend Equity ETF", type: "ETF" },
+  { ticker: "FCNTX", name: "Fidelity Contrafund", type: "Mutual Fund" },
+  { ticker: "VFIAX", name: "Vanguard 500 Index Fund", type: "Mutual Fund" },
+  { ticker: "FXAIX", name: "Fidelity 500 Index Fund", type: "Mutual Fund" },
+];
+
+const STRENGTH_POOL = [
+  "strong recent momentum relative to sector peers",
+  "consistent growth over the past several years",
+  "an established position with high customer loyalty",
+  "a healthy balance sheet with manageable debt",
+  "diversified revenue streams across segments",
+  "an attractive valuation relative to its own history",
+  "solid free cash flow generation",
+  "a wide competitive moat in its core market",
+  "a long, steadily growing payout history",
+  "broad diversification across sectors and geographies",
+  "a low cost structure relative to category peers",
+  "an experienced management team with a long track record",
+];
+
+const RISK_POOL = [
+  "valuation that looks stretched relative to growth",
+  "high sensitivity to interest rate changes",
+  "meaningful customer or revenue concentration",
+  "intensifying competition in its core markets",
+  "regulatory scrutiny that could weigh on growth",
+  "cyclical exposure to economic slowdowns",
+  "an elevated debt load relative to peers",
+  "thin trading volume that can widen spreads",
+  "a cost structure that's above the category average",
+  "notable insider selling worth watching",
+  "currency or geopolitical exposure that adds volatility",
+];
+
+// Deterministic hash so the same query always returns the same result.
+function hashString(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function mulberry32(seed) {
+  let a = seed;
+  return function () {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function pickN(rand, pool, n) {
+  const copy = [...pool];
+  const picked = [];
+  for (let i = 0; i < n && copy.length; i++) {
+    const idx = Math.floor(rand() * copy.length);
+    picked.push(copy.splice(idx, 1)[0]);
+  }
+  return picked;
+}
+
+function resolveIdentity(raw) {
+  const q = raw.trim();
+  const qLower = q.toLowerCase();
+
+  const byTicker = KNOWN.find((k) => k.ticker.toLowerCase() === qLower);
+  if (byTicker) return { ...byTicker, confidence: "High" };
+
+  const byName = KNOWN.find(
+    (k) => k.name.toLowerCase().includes(qLower) || qLower.includes(k.name.toLowerCase().split(" ")[0].toLowerCase())
+  );
+  if (byName) return { ...byName, confidence: "High" };
+
+  // Not in the known set — make a reasonable guess from the raw input.
+  const looksLikeTicker = /^[a-zA-Z.]{1,5}$/.test(q);
+  let type = "Stock";
+  if (/\betf\b/i.test(q)) type = "ETF";
+  else if (/\bfund\b|\bindex\b/i.test(q)) type = "Mutual Fund";
+
+  if (looksLikeTicker) {
+    return { ticker: q.toUpperCase(), name: q.toUpperCase(), type, confidence: "Medium" };
+  }
+  const words = q.split(/\s+/).filter(Boolean);
+  const guessedTicker = words.map((w) => w[0]).join("").toUpperCase().slice(0, 4) || "N/A";
+  return { ticker: guessedTicker, name: q, type, confidence: "Medium" };
+}
+
+function metricTemplate(type, rand) {
+  if (type === "ETF") {
+    return [
+      { label: "Expense Ratio", value: `${(0.03 + rand() * 0.5).toFixed(2)}%` },
+      { label: "AUM", value: `$${(1 + rand() * 400).toFixed(1)}B` },
+      { label: "YTD Return", value: `${(rand() * 30 - 8).toFixed(1)}%` },
+      { label: "Holdings", value: `${Math.round(50 + rand() * 3000)}` },
+    ];
+  }
+  if (type === "Mutual Fund") {
+    return [
+      { label: "Expense Ratio", value: `${(0.1 + rand() * 0.9).toFixed(2)}%` },
+      { label: "AUM", value: `$${(0.5 + rand() * 150).toFixed(1)}B` },
+      { label: "YTD Return", value: `${(rand() * 28 - 8).toFixed(1)}%` },
+      { label: "Manager Tenure", value: `${Math.round(1 + rand() * 20)} yrs` },
+    ];
+  }
+  return [
+    { label: "P/E Ratio", value: (8 + rand() * 42).toFixed(1) },
+    { label: "Market Cap", value: `$${(1 + rand() * 2500).toFixed(1)}B` },
+    { label: "YTD Return", value: `${(rand() * 60 - 20).toFixed(1)}%` },
+    { label: "Dividend Yield", value: `${(rand() * 4).toFixed(2)}%` },
+  ];
+}
+
+function verdictColor(score) {
+  const zone = ZONES.find((z) => score >= z.min && score <= z.max) || ZONES[2];
+  return zone.color;
+}
+function verdictLabel(score) {
+  const zone = ZONES.find((z) => score >= z.min && score <= z.max) || ZONES[2];
+  return zone.label;
+}
+
+function appraise(raw) {
+  const identity = resolveIdentity(raw);
+  const seed = hashString(identity.ticker + "|" + identity.type);
+  const rand = mulberry32(seed);
+
+  const score = Math.max(4, Math.min(96, Math.round(rand() * 70 + 15)));
+  const strengths = pickN(rand, STRENGTH_POOL, 3);
+  const risks = pickN(rand, RISK_POOL, 3);
+  const metrics = metricTemplate(identity.type, rand);
+  const verdict = verdictLabel(score);
+
+  const summary = `${identity.name} currently screens as a ${verdict.toLowerCase()} on this model. On the upside, it shows ${strengths[0]}. The main thing to weigh is ${risks[0]}.`;
+
+  return {
+    id: `${identity.ticker}-${Date.now()}`,
+    resolvedName: identity.name,
+    ticker: identity.ticker,
+    assetType: identity.type,
+    confidence: identity.confidence,
+    score,
+    verdict,
+    summary,
+    strengths,
+    risks,
+    metrics,
+  };
+}
+
+function Gauge({ score }) {
+  const cx = 150, cy = 150, r = 120;
+  const angleForScore = (s) => 180 - (s / 100) * 180;
+  const polar = (r2, angleDeg) => {
+    const rad = (angleDeg * Math.PI) / 180;
+    return { x: cx + r2 * Math.cos(rad), y: cy - r2 * Math.sin(rad) };
+  };
+  const arcPath = (r2, sStart, sEnd) => {
+    const p1 = polar(r2, angleForScore(sEnd));
+    const p2 = polar(r2, angleForScore(sStart));
+    return `M ${p1.x} ${p1.y} A ${r2} ${r2} 0 0 1 ${p2.x} ${p2.y}`;
+  };
+  const needleAngle = angleForScore(score);
+  const needleTip = polar(r - 20, needleAngle);
+
+  return (
+    <svg viewBox="0 0 300 178" className="gauge">
+      {ZONES.map((z) => (
+        <path key={z.label} d={arcPath(r, z.min, z.max)} stroke={z.color} strokeWidth="14" fill="none" />
+      ))}
+      {Array.from({ length: 11 }).map((_, i) => {
+        const s = i * 10;
+        const a = angleForScore(s);
+        const p1 = polar(r - 16, a);
+        const p2 = polar(r + 1, a);
+        return <line key={s} x1={p1.x} y1={p1.y} x2={p2.x} y2={p2.y} stroke="#EDE6D8" strokeWidth="1.5" opacity="0.45" />;
+      })}
+      <line x1={cx} y1={cy} x2={needleTip.x} y2={needleTip.y} stroke="#C9A24B" strokeWidth="3" strokeLinecap="round" />
+      <circle cx={cx} cy={cy} r="6.5" fill="#C9A24B" />
+      <text x={cx} y={cy + 40} textAnchor="middle" className="gauge-score">{Math.round(score)}</text>
+    </svg>
+  );
+}
+
+export default function App() {
+  const [query, setQuery] = useState("");
+  const [result, setResult] = useState(null);
+  const [history, setHistory] = useState([]);
+
+  function handleSubmit() {
+    const q = query.trim();
+    if (!q) return;
+    const r = appraise(q);
+    setResult(r);
+    setHistory((h) => [r, ...h.filter((x) => x.ticker !== r.ticker)].slice(0, 6));
+  }
+
+  function revisit(item) {
+    setResult(item);
+    setQuery(item.ticker);
+  }
+
+  return (
+    <div className="appraise-app">
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,500;9..144,600&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap');
+
+        .appraise-app {
+          --ink: #12181C;
+          --paper: #EDE6D8;
+          --paper-dim: #A9A192;
+          --brass: #C9A24B;
+          --sage: #6E8F5C;
+          --rust: #9C4A3C;
+          --line: rgba(237,230,216,0.14);
+          min-height: 100vh;
+          background: var(--ink);
+          color: var(--paper);
+          font-family: 'Inter', sans-serif;
+          padding: 56px 24px 90px;
+          box-sizing: border-box;
+        }
+        .appraise-app * { box-sizing: border-box; }
+        .wrap { max-width: 860px; margin: 0 auto; }
+
+        .eyebrow {
+          font-family: 'IBM Plex Mono', monospace;
+          font-size: 12px;
+          letter-spacing: 0.18em;
+          text-transform: uppercase;
+          color: var(--brass);
+          margin: 0 0 18px;
+        }
+        .eyebrow::before { content: "◆ "; }
+
+        h1.headline {
+          font-family: 'Fraunces', serif;
+          font-weight: 500;
+          font-style: italic;
+          font-size: clamp(34px, 5.5vw, 56px);
+          line-height: 1.05;
+          margin: 0 0 14px;
+        }
+        .sub {
+          font-size: 15px;
+          color: var(--paper-dim);
+          max-width: 520px;
+          line-height: 1.55;
+          margin: 0 0 36px;
+        }
+        .sub b { color: var(--paper); font-weight: 500; }
+
+        .entry {
+          display: flex;
+          align-items: flex-end;
+          gap: 18px;
+          border-bottom: 1px solid var(--brass);
+          padding-bottom: 14px;
+          margin-bottom: 44px;
+          flex-wrap: wrap;
+        }
+        .entry input {
+          flex: 1;
+          min-width: 200px;
+          background: transparent;
+          border: none;
+          outline: none;
+          color: var(--paper);
+          font-family: 'IBM Plex Mono', monospace;
+          font-size: clamp(18px, 3vw, 26px);
+          padding: 6px 2px;
+        }
+        .entry input::placeholder { color: rgba(237,230,216,0.32); }
+        .entry button {
+          font-family: 'IBM Plex Mono', monospace;
+          font-size: 13px;
+          letter-spacing: 0.08em;
+          text-transform: uppercase;
+          background: transparent;
+          border: 1px solid var(--brass);
+          color: var(--brass);
+          padding: 12px 22px;
+          cursor: pointer;
+          transition: background 0.15s ease, color 0.15s ease;
+          white-space: nowrap;
+        }
+        .entry button:hover { background: var(--brass); color: var(--ink); }
+
+        .card {
+          border-top: 1px solid var(--line);
+          padding-top: 36px;
+          animation: rise 0.35s ease both;
+        }
+        @keyframes rise { from { opacity: 0; transform: translateY(8px);} to { opacity: 1; transform: translateY(0);} }
+
+        .card-head {
+          display: flex;
+          justify-content: space-between;
+          align-items: flex-start;
+          flex-wrap: wrap;
+          gap: 12px;
+          margin-bottom: 28px;
+        }
+        .name-block .rname {
+          font-family: 'Fraunces', serif;
+          font-size: 26px;
+          font-weight: 500;
+          margin: 0 0 6px;
+        }
+        .tags { display: flex; gap: 8px; flex-wrap: wrap; }
+        .tag {
+          font-family: 'IBM Plex Mono', monospace;
+          font-size: 11px;
+          letter-spacing: 0.08em;
+          text-transform: uppercase;
+          border: 1px solid var(--line);
+          padding: 4px 10px;
+          color: var(--paper-dim);
+        }
+        .confidence {
+          font-family: 'IBM Plex Mono', monospace;
+          font-size: 12px;
+          color: var(--paper-dim);
+          text-align: right;
+        }
+        .confidence b { color: var(--paper); }
+
+        .gauge-row {
+          display: flex;
+          align-items: center;
+          gap: 36px;
+          flex-wrap: wrap;
+          margin-bottom: 20px;
+        }
+        .gauge { width: 260px; max-width: 100%; flex-shrink: 0; }
+        .gauge-score {
+          font-family: 'IBM Plex Mono', monospace;
+          font-size: 34px;
+          font-weight: 600;
+          fill: var(--paper);
+        }
+        .verdict-block { flex: 1; min-width: 220px; }
+        .verdict {
+          font-family: 'Fraunces', serif;
+          font-size: 32px;
+          font-weight: 600;
+          margin: 0 0 12px;
+        }
+        .summary { font-size: 15px; line-height: 1.65; color: var(--paper-dim); margin: 0; }
+
+        .columns {
+          display: flex;
+          gap: 40px;
+          flex-wrap: wrap;
+          margin: 36px 0;
+        }
+        .col { flex: 1; min-width: 240px; }
+        .col h3 {
+          font-family: 'IBM Plex Mono', monospace;
+          font-size: 12px;
+          letter-spacing: 0.14em;
+          text-transform: uppercase;
+          color: var(--paper-dim);
+          margin: 0 0 14px;
+        }
+        .col ul { list-style: none; padding: 0; margin: 0; }
+        .col li {
+          font-size: 14.5px;
+          line-height: 1.5;
+          padding: 8px 0;
+          border-bottom: 1px solid var(--line);
+          display: flex;
+          gap: 10px;
+        }
+        .col li:last-child { border-bottom: none; }
+        .mark { font-family: 'IBM Plex Mono', monospace; font-weight: 600; flex-shrink: 0; }
+        .mark.plus { color: var(--sage); }
+        .mark.minus { color: var(--rust); }
+
+        .metrics { border-top: 1px solid var(--line); margin-top: 8px; padding-top: 8px; }
+        .metric-row {
+          display: flex;
+          justify-content: space-between;
+          padding: 11px 0;
+          border-bottom: 1px dotted var(--line);
+          font-size: 14px;
+        }
+        .metric-row:last-child { border-bottom: none; }
+        .metric-label { color: var(--paper-dim); font-family: 'IBM Plex Mono', monospace; font-size: 12.5px; }
+        .metric-value { font-family: 'IBM Plex Mono', monospace; font-weight: 500; }
+
+        .disclaimer {
+          font-size: 12px;
+          color: var(--paper-dim);
+          border-top: 1px solid var(--line);
+          padding-top: 18px;
+          margin-top: 36px;
+          line-height: 1.6;
+        }
+
+        .history { margin-top: 56px; border-top: 1px solid var(--line); padding-top: 20px; }
+        .history h4 {
+          font-family: 'IBM Plex Mono', monospace;
+          font-size: 11px;
+          letter-spacing: 0.14em;
+          text-transform: uppercase;
+          color: var(--paper-dim);
+          margin: 0 0 14px;
+        }
+        .chips { display: flex; gap: 10px; flex-wrap: wrap; }
+        .chip {
+          font-family: 'IBM Plex Mono', monospace;
+          font-size: 12.5px;
+          display: flex;
+          align-items: center;
+          gap: 7px;
+          border: 1px solid var(--line);
+          padding: 7px 12px;
+          background: transparent;
+          color: var(--paper);
+          cursor: pointer;
+        }
+        .chip:hover { border-color: var(--brass); }
+        .chip .swatch { width: 7px; height: 7px; border-radius: 50%; }
+
+        @media (max-width: 560px) {
+          .gauge-row { flex-direction: column; align-items: flex-start; }
+          .card-head { flex-direction: column; }
+          .confidence { text-align: left; }
+        }
+      `}</style>
+
+      <div className="wrap">
+        <p className="eyebrow">Private Appraisal Desk</p>
+        <h1 className="headline">What are you holding?</h1>
+        <p className="sub">
+          Enter a ticker or a fund's full name — <b>AAPL</b>, <b>Apple</b>, <b>VTI</b>, <b>Fidelity Contrafund</b> — and get an instant read.
+        </p>
+
+        <div className="entry">
+          <input
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Enter") handleSubmit(); }}
+            placeholder="Ticker or fund name…"
+          />
+          <button type="button" onClick={handleSubmit}>Appraise →</button>
+        </div>
+
+        {result && (
+          <div className="card" key={result.id}>
+            <div className="card-head">
+              <div className="name-block">
+                <p className="rname">
+                  {result.resolvedName}{" "}
+                  <span style={{ color: "var(--paper-dim)", fontSize: 18 }}>{result.ticker}</span>
+                </p>
+                <div className="tags"><span className="tag">{result.assetType}</span></div>
+              </div>
+              <div className="confidence">Confidence<br /><b>{result.confidence}</b></div>
+            </div>
+
+            <div className="gauge-row">
+              <Gauge score={result.score} />
+              <div className="verdict-block">
+                <p className="verdict" style={{ color: verdictColor(result.score) }}>{result.verdict}</p>
+                <p className="summary">{result.summary}</p>
+              </div>
+            </div>
+
+            <div className="columns">
+              <div className="col">
+                <h3>Strengths</h3>
+                <ul>{result.strengths.map((s, i) => (
+                  <li key={i}><span className="mark plus">+</span><span>{s}</span></li>
+                ))}</ul>
+              </div>
+              <div className="col">
+                <h3>Risks</h3>
+                <ul>{result.risks.map((s, i) => (
+                  <li key={i}><span className="mark minus">–</span><span>{s}</span></li>
+                ))}</ul>
+              </div>
+            </div>
+
+            <div className="metrics">
+              {result.metrics.map((m, i) => (
+                <div className="metric-row" key={i}>
+                  <span className="metric-label">{m.label}</span>
+                  <span className="metric-value">{m.value}</span>
+                </div>
+              ))}
+            </div>
+
+            <p className="disclaimer">
+              This is a simulated, illustrative rating generated instantly from a simple deterministic model — it does not use live market data or real financials. It's a fast starting point, not financial advice; check real, current data and consider talking to a financial professional before making decisions.
+            </p>
+          </div>
+        )}
+
+        {history.length > 0 && (
+          <div className="history">
+            <h4>Previously appraised</h4>
+            <div className="chips">
+              {history.map((h) => (
+                <button className="chip" key={h.id} onClick={() => revisit(h)}>
+                  <span className="swatch" style={{ background: verdictColor(h.score) }} />
+                  {h.ticker}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
